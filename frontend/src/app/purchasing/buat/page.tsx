@@ -12,19 +12,16 @@ import { logActivity, USER_ACTIVITY } from '@/lib/userActivity'
 import { localDateStr, nowWIB } from '@/lib/date'
 import DiscountInput from '@/components/DiscountInput'
 import { parseDiscount, discountOf, netPrice } from '@/lib/discount'
-import { BANK_ACCOUNT_OPTIONS } from '@/lib/debtLoanOptions'
 
 type Supplier = { id: number; name: string }
 type Category = { id: number; name: string }
 type Product = { id: number; name: string; categories: { name: string } | null; unit_of_measurement_id: number | null }
 type ItemRow = { product_id: number | ''; query: string; qty: string; base_price: string; unit_id: number | ''; discount: string }
-type PaymentMethod = 'tunai' | 'transfer' | 'tempo' | 'giro'
+type PaymentMethod = 'cash' | 'tempo'
 
 const PAYMENT_METHODS: { id: PaymentMethod; label: string; hint: string }[] = [
-  { id: 'tunai', label: 'Tunai', hint: 'Lunas, dari kas toko' },
-  { id: 'transfer', label: 'Transfer', hint: 'Lunas, lewat bank' },
+  { id: 'cash', label: 'Cash', hint: 'Lunas, tanpa tagihan' },
   { id: 'tempo', label: 'Tempo', hint: 'Bayar nanti, jadi tagihan' },
-  { id: 'giro', label: 'Giro', hint: 'Cek mundur ke supplier' },
 ]
 type Warehouse = { id: number; name: string; code: string }
 type UnitOfMeasurement = { id: number; name: string; abbreviation: string }
@@ -81,10 +78,6 @@ export default function BuatPurchasingPage() {
   // Payment — only asked when the goods are already in the store ("Ya, sudah")
   const [paymentMethod, setPaymentMethod] = useState<PaymentMethod | ''>('')
   const [paymentDate, setPaymentDate] = useState('')
-  const [paymentAccount, setPaymentAccount] = useState<string>(BANK_ACCOUNT_OPTIONS[0])
-  const [paymentRef, setPaymentRef] = useState('')
-  const [giroNo, setGiroNo] = useState('')
-  const [giroDate, setGiroDate] = useState('')
   const [submitting, setSubmitting] = useState(false)
   const [error, setError] = useState<string | null>(null)
   const [success, setSuccess] = useState<string | null>(null)
@@ -343,7 +336,6 @@ export default function BuatPurchasingPage() {
     if (isPaymentMode) {
       if (!paymentMethod) { setError('Pilih metode pembayaran.'); return }
       if (paymentMethod === 'tempo' && !jatuhTempo) { setError('Isi tanggal Jatuh Tempo.'); return }
-      if (paymentMethod === 'giro' && (!giroNo.trim() || !giroDate)) { setError('Isi No. Giro dan Tanggal cair.'); return }
     }
 
     const totalValue = Math.round(validItems.reduce((sum, r) => sum + lineNet(r), 0) * 100) / 100
@@ -400,22 +392,20 @@ export default function BuatPurchasingPage() {
     const dueTolerance = effectiveDue
       ? localDateStr(new Date(new Date(effectiveDue).getTime() + 21 * 24 * 60 * 60 * 1000))
       : null
-    const paidNow = isPaymentMode && (paymentMethod === 'tunai' || paymentMethod === 'transfer')
+    const paidNow = isPaymentMode && paymentMethod === 'cash'
     const payDate = paymentDate || date
 
     const header = { code, supplier_id: supplierId, date, notes: notes.trim() || null, total: totalValue, created_by: appUser?.id, status, due_date: effectiveDue || null, due_tolerance: dueTolerance }
     const paymentCols = isPaymentMode ? {
       payment_method: paymentMethod,
-      payment_account: paymentMethod === 'transfer' || paymentMethod === 'giro' ? paymentAccount : null,
-      payment_ref: paymentMethod === 'transfer' ? (paymentRef.trim() || null) : paymentMethod === 'giro' ? giroNo.trim() : null,
-      payment_date: paidNow ? payDate : paymentMethod === 'giro' ? giroDate : null,
+      payment_date: paidNow ? payDate : null,
     } : {}
 
     let paymentColsSaved = true
     let { data: pur, error: purErr } = await supabase.from('purchasing')
       .insert({ ...header, ...paymentCols }).select('id').single()
     // Migration 20261223000003 not applied yet: save without the payment columns
-    // so the purchase itself isn't blocked; outflow/giro/bills below still record it.
+    // so the purchase itself isn't blocked; the outflow/bills below still record it.
     if (purErr && isPaymentMode && /payment_|schema cache|column/i.test(purErr.message)) {
       paymentColsSaved = false
       ;({ data: pur, error: purErr } = await supabase.from('purchasing').insert(header).select('id').single())
@@ -519,28 +509,13 @@ export default function BuatPurchasingPage() {
       // and Arus Keuangan; purchasing_id keeps it out of the daily cash-drawer list).
       const { error: outErr } = await supabase.from('outflow').insert({
         date: payDate,
-        category: paymentMethod === 'tunai' ? 'Pembelian · Tunai' : `Pembelian · Transfer ${paymentAccount}`,
+        category: 'Pembelian · Cash',
         amount: totalValue,
-        description: `${code} · ${selectedSupplier!.name}${paymentMethod === 'transfer' && paymentRef.trim() ? ` · Ref ${paymentRef.trim()}` : ''}`,
+        description: `${code} · ${selectedSupplier!.name}`,
         purchasing_id: pur.id,
         paid_by: appUser?.id ?? null,
       })
       if (outErr) { setError(`Purchasing tersimpan, tapi pembayaran gagal dicatat: ${outErr.message}`); setSubmitting(false); return }
-    }
-    if (isPaymentMode && paymentMethod === 'giro') {
-      // Same shape the Tagihan Giro page creates: one debt_loan + one installment due on the clearing date.
-      const { data: giro, error: giroErr } = await supabase.from('debt_loan').insert({
-        bank_account: paymentAccount, debt_type: 'Giro', date,
-        debt_amount: totalValue, installment_type: 'monthly', installment_amount: totalValue,
-        due_date: giroDate, period: null, supplier_id: Number(supplierId),
-      }).select('id').single()
-      if (giroErr || !giro) { setError(`Purchasing tersimpan, tapi giro gagal dicatat: ${giroErr?.message ?? ''}`); setSubmitting(false); return }
-      const { error: detErr } = await supabase.from('debt_loan_detail').insert({
-        debt_loan_id: giro.id, code: giroNo.trim(), date, due_date: giroDate,
-        installment_amount: totalValue, installment_due_date: giroDate, is_paid: false,
-      })
-      if (detErr) { setError(`Purchasing tersimpan, tapi giro gagal dicatat: ${detErr.message}`); setSubmitting(false); return }
-      if (paymentColsSaved) await supabase.from('purchasing').update({ debt_loan_id: giro.id }).eq('id', pur.id)
     }
 
     setSubmitting(false)
@@ -549,9 +524,7 @@ export default function BuatPurchasingPage() {
       await logActivity(supabase, appUser?.id,
         USER_ACTIVITY.CREATE_DELIVERY_ORDER(appUser?.name ?? 'User', selectedSupplier!.name))
     } else {
-      const payNote = !isPaymentMode ? ''
-        : paymentMethod === 'giro' ? ' Giro dicatat di Tagihan Giro.'
-        : paidNow ? ' Pembayaran dicatat lunas.' : ''
+      const payNote = paidNow ? ' Dibayar cash, tanpa tagihan.' : ''
       const migNote = paymentColsSaved ? '' : ' (Metode pembayaran belum tersimpan di purchasing — jalankan migration 20261223000003.)'
       setSuccess(`Purchasing ${code} berhasil disimpan.${periodVal > 0 ? ` ${periodVal + 3} tagihan dibuat.` : ''}${payNote}${migNote}`)
       await logActivity(supabase, appUser?.id,
@@ -564,9 +537,6 @@ export default function BuatPurchasingPage() {
     setWarehouseId('')
     setPaymentMethod('')
     setPaymentDate('')
-    setPaymentRef('')
-    setGiroNo('')
-    setGiroDate('')
   }
 
   return (
@@ -1056,33 +1026,15 @@ export default function BuatPurchasingPage() {
                 })}
               </div>
 
-              {(paymentMethod === 'tunai' || paymentMethod === 'transfer') && (
+              {paymentMethod === 'cash' && (
                 <div className="space-y-3">
-                  {paymentMethod === 'transfer' && (
-                    <div>
-                      <label className="block text-xs text-gray-500 mb-1">Rekening asal</label>
-                      <select value={paymentAccount} onChange={e => setPaymentAccount(e.target.value)}
-                        className="w-full border border-gray-300 rounded-lg px-3 py-2.5 text-sm bg-white focus:outline-none focus:ring-2 focus:ring-[#121358]">
-                        {BANK_ACCOUNT_OPTIONS.map(b => <option key={b} value={b}>{b}</option>)}
-                      </select>
-                    </div>
-                  )}
-                  <div className={paymentMethod === 'transfer' ? 'grid grid-cols-2 gap-3' : ''}>
-                    <div>
-                      <label className="block text-xs text-gray-500 mb-1">{paymentMethod === 'tunai' ? 'Tanggal bayar' : 'Tanggal transfer'}</label>
-                      <input type="date" value={paymentDate || date} onChange={e => setPaymentDate(e.target.value)}
-                        className="w-full border border-gray-300 rounded-lg px-3 py-2.5 text-sm focus:outline-none focus:ring-2 focus:ring-[#121358]" />
-                    </div>
-                    {paymentMethod === 'transfer' && (
-                      <div>
-                        <label className="block text-xs text-gray-500 mb-1">No. referensi</label>
-                        <input type="text" value={paymentRef} onChange={e => setPaymentRef(e.target.value)} placeholder="Opsional"
-                          className="w-full border border-gray-300 rounded-lg px-3 py-2.5 text-sm focus:outline-none focus:ring-2 focus:ring-[#121358]" />
-                      </div>
-                    )}
+                  <div>
+                    <label className="block text-xs text-gray-500 mb-1">Tanggal bayar</label>
+                    <input type="date" value={paymentDate || date} onChange={e => setPaymentDate(e.target.value)}
+                      className="w-full border border-gray-300 rounded-lg px-3 py-2.5 text-sm focus:outline-none focus:ring-2 focus:ring-[#121358]" />
                   </div>
                   <p className="text-xs text-[#121358] bg-[#EEF0FF] rounded-lg px-3 py-2">
-                    Langsung <b>lunas</b>. {total > 0 ? `Rp ${fmt(total)}` : 'Totalnya'} tercatat sebagai pengeluaran Purchasing{paymentMethod === 'transfer' ? ' (transfer)' : ''}. Tidak ada tagihan dibuat.
+                    Langsung <b>lunas</b>, tidak ada tagihan dibuat. {total > 0 ? `Rp ${fmt(total)}` : 'Totalnya'} tercatat sebagai pengeluaran Purchasing.
                   </p>
                 </div>
               )}
@@ -1102,33 +1054,6 @@ export default function BuatPurchasingPage() {
                       Dibuat <b>{periodWeeks + 3} tagihan mingguan</b> ({periodWeeks} minggu + 3 minggu toleransi), ± Rp {fmt(Math.floor(total / (periodWeeks + 3)))} / minggu. Bayar lewat menu Tagihan.
                     </p>
                   )}
-                </div>
-              )}
-
-              {paymentMethod === 'giro' && (
-                <div className="space-y-3">
-                  <div className="grid grid-cols-2 gap-3">
-                    <div>
-                      <label className="block text-xs text-gray-500 mb-1">No. Giro <span className="text-red-500">*</span></label>
-                      <input type="text" value={giroNo} onChange={e => setGiroNo(e.target.value)} placeholder="mis. BG 123456"
-                        className="w-full border border-gray-300 rounded-lg px-3 py-2.5 text-sm focus:outline-none focus:ring-2 focus:ring-[#121358]" />
-                    </div>
-                    <div>
-                      <label className="block text-xs text-gray-500 mb-1">Bank <span className="text-red-500">*</span></label>
-                      <select value={paymentAccount} onChange={e => setPaymentAccount(e.target.value)}
-                        className="w-full border border-gray-300 rounded-lg px-3 py-2.5 text-sm bg-white focus:outline-none focus:ring-2 focus:ring-[#121358]">
-                        {BANK_ACCOUNT_OPTIONS.map(b => <option key={b} value={b}>{b}</option>)}
-                      </select>
-                    </div>
-                  </div>
-                  <div>
-                    <label className="block text-xs text-gray-500 mb-1">Tanggal cair <span className="text-red-500">*</span></label>
-                    <input type="date" value={giroDate} min={date} onChange={e => setGiroDate(e.target.value)}
-                      className="w-full border border-gray-300 rounded-lg px-3 py-2.5 text-sm focus:outline-none focus:ring-2 focus:ring-[#121358]" />
-                  </div>
-                  <p className="text-xs text-[#121358] bg-[#EEF0FF] rounded-lg px-3 py-2">
-                    Masuk ke menu <b>Tagihan Giro</b> dan ditandai lunas saat giro cair.
-                  </p>
                 </div>
               )}
             </div>
