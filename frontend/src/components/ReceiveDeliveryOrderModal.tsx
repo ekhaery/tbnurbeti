@@ -7,6 +7,7 @@ import { faXmark, faBoxOpen, faCheck } from '@fortawesome/free-solid-svg-icons'
 import { useAuth } from '@/context/AuthContext'
 import { logActivity, USER_ACTIVITY } from '@/lib/userActivity'
 import { localDateStr } from '@/lib/date'
+import DiscountInput from '@/components/DiscountInput'
 
 type ReceiveItem = {
   id: number
@@ -346,10 +347,12 @@ export default function ReceiveDeliveryOrderModal({
                   </div>
                   <div>
                     <label className="block text-xs text-gray-400 mb-1">Diskon (%) <span className="font-normal">— opsional</span></label>
-                    <input type="text" inputMode="decimal" value={item.discountPercent}
+                    <DiscountInput
+                      value={item.discountPercent}
                       placeholder="0 atau 15+3+6"
-                      onChange={e => { const v = e.target.value; if (/^[\d.,+\s]*$/.test(v)) updateItem(idx, 'discountPercent', v) }}
-                      className={`w-36 border rounded-lg px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-[#121358] disabled:bg-gray-50 ${parsedDisc ? 'border-gray-300' : 'border-red-400'}`} />
+                      invalid={!parsedDisc}
+                      onChange={v => updateItem(idx, 'discountPercent', v)}
+                      className="w-48" />
                     {!parsedDisc && (
                       <p className="text-[11px] text-red-500 mt-1">Format diskon: angka 0–100, bertingkat pakai + (mis. 15+3+6)</p>
                     )}
