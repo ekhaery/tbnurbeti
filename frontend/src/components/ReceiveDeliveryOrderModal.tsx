@@ -8,6 +8,7 @@ import { useAuth } from '@/context/AuthContext'
 import { logActivity, USER_ACTIVITY } from '@/lib/userActivity'
 import { localDateStr } from '@/lib/date'
 import DiscountInput from '@/components/DiscountInput'
+import { parseDiscount, discountOf, netPrice } from '@/lib/discount'
 
 type ReceiveItem = {
   id: number
@@ -50,22 +51,6 @@ type ItemInput = {
 }
 
 const fmt = (n: number) => n.toLocaleString('id-ID')
-// Same rounding formula the RPC uses server-side, so the preview shown here
-// never contradicts what actually gets stored.
-const netPrice = (gross: number, discountPercent: number) => Math.round(gross * (1 - discountPercent / 100) * 100) / 100
-
-// Supplier invoices often stack discounts ("15+3+6" = 15%, then 3% of the rest,
-// then 6%). Returns each step plus the single equivalent percent sent to the RPC,
-// or null when the input isn't a valid "a+b+c" list of 0–100 numbers.
-const parseDiscount = (input: string): { steps: number[]; effective: number } | null => {
-  const trimmed = input.replace(/\s+/g, '').replace(/,/g, '.')
-  if (trimmed === '') return { steps: [], effective: 0 }
-  const steps = trimmed.split('+').map(Number)
-  if (steps.some(d => !Number.isFinite(d) || d < 0 || d > 100)) return null
-  const remaining = steps.reduce((acc, d) => acc * (1 - d / 100), 1)
-  return { steps, effective: (1 - remaining) * 100 }
-}
-const discountOf = (input: string) => parseDiscount(input)?.effective ?? 0
 
 export default function ReceiveDeliveryOrderModal({
   purchasing,
