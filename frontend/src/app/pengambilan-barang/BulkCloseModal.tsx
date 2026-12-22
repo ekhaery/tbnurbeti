@@ -54,7 +54,7 @@ export default function BulkCloseModal({ pending, appUserId, onClose, onDone }: 
         </div>
         <p className="text-xs text-gray-600 leading-relaxed">
           Untuk item lama yang sumbernya sudah tidak diingat. Item ini ditutup sebagai <b>gudang sendiri</b> dengan
-          harga modal biasa, tanpa tagihan.
+          harga modal biasa (atau harga beli terakhir kalau belum ada modal biasa), tanpa tagihan.
         </p>
 
         <div className="bg-white rounded-xl shadow-sm p-3 space-y-1.5">
@@ -88,12 +88,12 @@ export default function BulkCloseModal({ pending, appUserId, onClose, onDone }: 
             <div className="bg-gray-100 rounded-lg p-2.5">
               <p className="text-[11px] text-gray-600">Nilai koreksi stok</p>
               <p className="text-lg font-bold text-[#121358]">Rp {fmt(value)}</p>
-              <p className="text-[11px] text-gray-600">pakai modal biasa</p>
+              <p className="text-[11px] text-gray-600">modal biasa / beli terakhir</p>
             </div>
           </div>
           {noPrice.length > 0 && (
             <div className="rounded-lg bg-amber-50 border border-amber-200 px-3 py-2 text-[11px] leading-relaxed text-amber-900">
-              <b>{noPrice.length} item ({noPriceNames.length} produk) belum punya modal biasa</b>, mis.{' '}
+              <b>{noPrice.length} item ({noPriceNames.length} produk) belum punya harga modal sama sekali</b>, mis.{' '}
               {noPriceNames.slice(0, 3).join(', ')}{noPriceNames.length > 3 ? ', …' : ''}. Item ini <u>tidak</u> ikut ditutup
               sampai harga modalnya diisi.
             </div>

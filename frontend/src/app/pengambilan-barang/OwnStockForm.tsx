@@ -22,6 +22,7 @@ type Props = {
   productName: string
   abbr: string
   basePrice: number | null
+  lastCost?: number | null // last purchase price, used when the product has no base_price
   qtyNeeded: number
   warehouses: Warehouse[]
   stocks: ProductStock[]
@@ -35,7 +36,7 @@ type Props = {
 // simply wrong. Closes the items as a stock correction (no bill) and optionally records
 // the remaining physical count — every warehouse counted = a real stock opname.
 export default function OwnStockForm({
-  itemIds, productName, abbr, basePrice, qtyNeeded, warehouses, stocks, opnamed, appUserId, submitLabel, onSaved,
+  itemIds, productName, abbr, basePrice, lastCost, qtyNeeded, warehouses, stocks, opnamed, appUserId, submitLabel, onSaved,
 }: Props) {
   const supabase = createClient()
   const linkedIds = stocks.map(s => s.warehouse_id)
@@ -43,7 +44,11 @@ export default function OwnStockForm({
   // null = not picked yet: follow the warehouse with the most recorded stock (stocks load async)
   const [picked, setPicked] = useState<number | '' | null>(null)
   const warehouseId: number | '' = picked ?? bestWarehouse ?? ''
-  const [unitCost, setUnitCost] = useState(basePrice ? String(basePrice) : '')
+  // null = not typed yet: follow the automatic cost (modal biasa, else last purchase price),
+  // which may arrive after mount
+  const autoCost = basePrice && basePrice > 0 ? basePrice : lastCost && lastCost > 0 ? lastCost : null
+  const [typedCost, setTypedCost] = useState<string | null>(null)
+  const unitCost = typedCost ?? (autoCost ? String(autoCost) : '')
   const [countOn, setCountOn] = useState(false)
   const [counts, setCounts] = useState<Record<number, string>>({})
   const [extraIds, setExtraIds] = useState<number[]>([])
@@ -113,14 +118,18 @@ export default function OwnStockForm({
             inputMode="decimal"
             min="0"
             value={unitCost}
-            onChange={e => setUnitCost(e.target.value)}
+            onChange={e => setTypedCost(e.target.value)}
             placeholder="0"
             className="w-full border border-gray-300 rounded-lg px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-[#121358]"
           />
         </div>
       </div>
       <p className="text-[11px] text-gray-400 -mt-1">
-        {basePrice ? 'Diisi otomatis dari modal biasa (harga beli terakhir). Bisa diubah.' : 'Produk ini belum punya modal biasa — isi harga modalnya.'}
+        {basePrice && basePrice > 0
+          ? 'Terisi otomatis dari modal biasa. Bisa diubah.'
+          : autoCost
+            ? 'Terisi otomatis dari harga beli terakhir (produk ini belum punya modal biasa). Bisa diubah.'
+            : 'Produk ini belum pernah dibeli dan belum punya modal biasa — isi harga modalnya.'}
       </p>
 
       <div className={`rounded-xl overflow-hidden ${countOn ? 'border-2 border-[#121358]' : 'border border-dashed border-gray-300'}`}>

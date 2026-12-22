@@ -4,14 +4,14 @@
 -- resolve_external_own_stock closes one or more transaction_items' external_qty as a
 -- stock correction: a purchasing record under supplier 'Koreksi Stok' (total 0, no
 -- bill), one purchasing_item + an already-consumed stock_batch per item at the given
--- cost (default products.base_price), so the sale gets its HPP. Optionally the remaining
+-- cost (default: base_price, else last purchase price), so the sale gets its HPP. Optionally the remaining
 -- physical stock is counted per warehouse:
 --   * every warehouse counted (p_full_opname) -> a real stock_opname session for that
 --     product, confirmed via confirm_stock_opname (product counts as opname'd);
 --   * only some warehouses -> just those product_warehouse rows are updated.
 --
 -- close_external_backlog closes all old pending items in bulk the same way (owner, for
--- backlog nobody remembers), skipping products without a base_price.
+-- backlog nobody remembers), skipping products with no price at all.
 --
 -- undo_external_resolution reverts one item closed by either function.
 
@@ -29,6 +29,22 @@ begin
   end if;
   return v_id;
 end;
+$$;
+
+-- Default cost for a correction: products.base_price (modal biasa), else the product's
+-- last purchase price, else null.
+create or replace function product_default_cost(p_product_id integer)
+returns numeric
+language sql
+stable
+security definer
+as $$
+  select coalesce(
+    (select nullif(base_price, 0) from products where id = p_product_id),
+    (select pi.base_price from purchasing_items pi
+     where pi.product_id = p_product_id and pi.base_price > 0
+     order by pi.id desc limit 1)
+  );
 $$;
 
 -- Attach one item's external_qty to an existing correction purchasing.
@@ -49,12 +65,11 @@ declare
   v_batch_id integer;
   v_cogs numeric;
 begin
-  select ti.id, ti.product_id, ti.external_qty, p.base_price
+  select ti.id, ti.product_id, ti.external_qty
   into v_item
   from transaction_items ti
-  join products p on p.id = ti.product_id
   where ti.id = p_transaction_item_id
-  for update of ti;
+  for update;
 
   if not found then
     raise exception 'transaction_item % tidak ditemukan', p_transaction_item_id;
@@ -63,7 +78,7 @@ begin
     raise exception 'item % tidak punya kekurangan stok', p_transaction_item_id;
   end if;
 
-  v_cost := coalesce(p_unit_cost, v_item.base_price);
+  v_cost := coalesce(p_unit_cost, product_default_cost(v_item.product_id));
   if v_cost is null or v_cost <= 0 then
     raise exception 'harga modal belum ada untuk item %', p_transaction_item_id;
   end if;
@@ -223,9 +238,8 @@ begin
   select count(*) into v_skipped
   from transaction_items ti
   join transactions t on t.id = ti.transaction_id
-  join products p on p.id = ti.product_id
   where ti.external_qty > 0 and t.date < p_before
-    and coalesce(p.base_price, 0) <= 0;
+    and coalesce(product_default_cost(ti.product_id), 0) <= 0;
 
   v_code := 'TUTUP-MASSAL-' || to_char(current_date, 'YYYYMMDD') || '-' || floor(extract(epoch from clock_timestamp()))::bigint;
 
@@ -236,17 +250,16 @@ begin
   returning id into v_purchasing_id;
 
   for v_item in
-    select ti.id, ti.external_qty, p.base_price
+    select ti.id, ti.external_qty, product_default_cost(ti.product_id) as cost
     from transaction_items ti
     join transactions t on t.id = ti.transaction_id
-    join products p on p.id = ti.product_id
     where ti.external_qty > 0 and t.date < p_before
-      and coalesce(p.base_price, 0) > 0
+      and coalesce(product_default_cost(ti.product_id), 0) > 0
     order by ti.id
   loop
-    perform _resolve_item_own_stock(v_purchasing_id, v_item.id, null, null);
+    perform _resolve_item_own_stock(v_purchasing_id, v_item.id, v_item.cost, null);
     v_closed := v_closed + 1;
-    v_value := v_value + v_item.external_qty * v_item.base_price;
+    v_value := v_value + v_item.external_qty * v_item.cost;
   end loop;
 
   if v_closed = 0 then

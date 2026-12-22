@@ -88,6 +88,7 @@ export default function PengambilanBarangPage() {
   const [warehouses, setWarehouses] = useState<Warehouse[]>([])
   const [stocks, setStocks] = useState<Record<number, ProductStock[]>>({})
   const [opnamed, setOpnamed] = useState<Set<number>>(new Set())
+  const [lastCosts, setLastCosts] = useState<Record<number, number>>({})
   const [fetching, setFetching] = useState(true)
   const [loadError, setLoadError] = useState<string | null>(null)
   const [tab, setTab] = useState<Tab>('pending')
@@ -117,7 +118,7 @@ export default function PengambilanBarangPage() {
   // Recorded warehouse stock + opname status for the products still pending
   const loadProductInfo = async (rows: ExternalItem[]) => {
     const ids = Array.from(new Set(rows.filter(r => r.external_qty > 0).map(r => r.product_id)))
-    if (ids.length === 0) { setStocks({}); setOpnamed(new Set()); return }
+    if (ids.length === 0) { setStocks({}); setOpnamed(new Set()); setLastCosts({}); return }
     const [{ data: pw }, { data: op }] = await Promise.all([
       supabase.from('product_warehouse').select('product_id, warehouse_id, stock').in('product_id', ids),
       supabase.from('stock_opname_items').select('product_id, stock_opname_sessions!inner(status)')
@@ -129,6 +130,23 @@ export default function PengambilanBarangPage() {
     }
     setStocks(map)
     setOpnamed(new Set(((op ?? []) as { product_id: number }[]).map(r => r.product_id)))
+
+    // Products without modal biasa: fall back to their last purchase price
+    const noPrice = Array.from(new Set(rows
+      .filter(r => r.external_qty > 0 && !((r.products?.base_price ?? 0) > 0))
+      .map(r => r.product_id)))
+    if (noPrice.length === 0) { setLastCosts({}); return }
+    const { data: pis } = await supabase.from('purchasing_items')
+      .select('product_id, base_price')
+      .in('product_id', noPrice)
+      .gt('base_price', 0)
+      .order('id', { ascending: false })
+      .limit(5000)
+    const costs: Record<number, number> = {}
+    for (const r of (pis ?? []) as { product_id: number; base_price: number }[]) {
+      if (costs[r.product_id] === undefined) costs[r.product_id] = Number(r.base_price)
+    }
+    setLastCosts(costs)
   }
 
   const applyItems = (data: unknown, error?: { message: string } | null) => {
@@ -560,6 +578,7 @@ export default function PengambilanBarangPage() {
                       productName={item.products?.name ?? ''}
                       abbr={abbr}
                       basePrice={item.products?.base_price ?? null}
+                      lastCost={lastCosts[item.product_id] ?? null}
                       qtyNeeded={item.external_qty}
                       warehouses={warehouses}
                       stocks={stocks[item.product_id] ?? []}
@@ -642,6 +661,7 @@ export default function PengambilanBarangPage() {
               productName={sheetGroup.name}
               abbr={sheetGroup.abbr}
               basePrice={sheetGroup.basePrice}
+              lastCost={lastCosts[sheetGroup.productId] ?? null}
               qtyNeeded={sheetItems.reduce((s, i) => s + i.external_qty, 0)}
               warehouses={warehouses}
               stocks={stocks[sheetGroup.productId] ?? []}
@@ -667,7 +687,7 @@ export default function PengambilanBarangPage() {
           date: i.transactions?.date ?? '',
           name: i.products?.name ?? '-',
           qty: i.external_qty,
-          basePrice: i.products?.base_price ?? null,
+          basePrice: (i.products?.base_price ?? 0) > 0 ? i.products!.base_price : lastCosts[i.product_id] ?? null,
         }))}
         appUserId={appUser?.id ?? null}
         onClose={() => setShowBulk(false)}
