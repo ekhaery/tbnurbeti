@@ -7,6 +7,8 @@ import { faXmark, faBoxOpen, faCheck } from '@fortawesome/free-solid-svg-icons'
 import { useAuth } from '@/context/AuthContext'
 import { logActivity, USER_ACTIVITY } from '@/lib/userActivity'
 import { localDateStr } from '@/lib/date'
+import DiscountInput from '@/components/DiscountInput'
+import { parseDiscount, discountOf, netPrice } from '@/lib/discount'
 
 type ReceiveItem = {
   id: number
@@ -49,22 +51,6 @@ type ItemInput = {
 }
 
 const fmt = (n: number) => n.toLocaleString('id-ID')
-// Same rounding formula the RPC uses server-side, so the preview shown here
-// never contradicts what actually gets stored.
-const netPrice = (gross: number, discountPercent: number) => Math.round(gross * (1 - discountPercent / 100) * 100) / 100
-
-// Supplier invoices often stack discounts ("15+3+6" = 15%, then 3% of the rest,
-// then 6%). Returns each step plus the single equivalent percent sent to the RPC,
-// or null when the input isn't a valid "a+b+c" list of 0–100 numbers.
-const parseDiscount = (input: string): { steps: number[]; effective: number } | null => {
-  const trimmed = input.replace(/\s+/g, '').replace(/,/g, '.')
-  if (trimmed === '') return { steps: [], effective: 0 }
-  const steps = trimmed.split('+').map(Number)
-  if (steps.some(d => !Number.isFinite(d) || d < 0 || d > 100)) return null
-  const remaining = steps.reduce((acc, d) => acc * (1 - d / 100), 1)
-  return { steps, effective: (1 - remaining) * 100 }
-}
-const discountOf = (input: string) => parseDiscount(input)?.effective ?? 0
 
 export default function ReceiveDeliveryOrderModal({
   purchasing,
@@ -346,10 +332,12 @@ export default function ReceiveDeliveryOrderModal({
                   </div>
                   <div>
                     <label className="block text-xs text-gray-400 mb-1">Diskon (%) <span className="font-normal">— opsional</span></label>
-                    <input type="text" inputMode="decimal" value={item.discountPercent}
+                    <DiscountInput
+                      value={item.discountPercent}
                       placeholder="0 atau 15+3+6"
-                      onChange={e => { const v = e.target.value; if (/^[\d.,+\s]*$/.test(v)) updateItem(idx, 'discountPercent', v) }}
-                      className={`w-36 border rounded-lg px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-[#121358] disabled:bg-gray-50 ${parsedDisc ? 'border-gray-300' : 'border-red-400'}`} />
+                      invalid={!parsedDisc}
+                      onChange={v => updateItem(idx, 'discountPercent', v)}
+                      className="w-48" />
                     {!parsedDisc && (
                       <p className="text-[11px] text-red-500 mt-1">Format diskon: angka 0–100, bertingkat pakai + (mis. 15+3+6)</p>
                     )}

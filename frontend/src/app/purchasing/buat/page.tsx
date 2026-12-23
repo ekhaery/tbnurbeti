@@ -10,17 +10,29 @@ import { toTitleCase } from '@/lib/utils'
 import type { PurchasingStatus } from '@/lib/purchasingStatus'
 import { logActivity, USER_ACTIVITY } from '@/lib/userActivity'
 import { localDateStr, nowWIB } from '@/lib/date'
+import DiscountInput from '@/components/DiscountInput'
+import { parseDiscount, discountOf, netPrice } from '@/lib/discount'
 
 type Supplier = { id: number; name: string }
 type Category = { id: number; name: string }
 type Product = { id: number; name: string; categories: { name: string } | null; unit_of_measurement_id: number | null }
-type ItemRow = { product_id: number | ''; query: string; qty: string; base_price: string; unit_id: number | '' }
+type ItemRow = { product_id: number | ''; query: string; qty: string; base_price: string; unit_id: number | ''; discount: string }
+type PaymentMethod = 'cash' | 'tempo'
+
+const PAYMENT_METHODS: { id: PaymentMethod; label: string; hint: string }[] = [
+  { id: 'cash', label: 'Cash', hint: 'Lunas, tanpa tagihan' },
+  { id: 'tempo', label: 'Tempo', hint: 'Bayar nanti, jadi tagihan' },
+]
 type Warehouse = { id: number; name: string; code: string }
 type UnitOfMeasurement = { id: number; name: string; abbreviation: string }
 type UnitConversion = { product_id: number; unit_of_measurement_id: number; factor_to_base: number; context: 'purchase' | 'sale' | 'both' }
 type AutocompleteState = { open: boolean; focused: number }
 
-const emptyItem = (): ItemRow => ({ product_id: '', query: '', qty: '', base_price: '', unit_id: '' })
+const emptyItem = (): ItemRow => ({ product_id: '', query: '', qty: '', base_price: '', unit_id: '', discount: '' })
+
+// Row total after the (possibly stacked) supplier discount, in the unit the staff typed.
+const lineGross = (r: ItemRow) => (parseFloat(r.qty) || 0) * (parseFloat(r.base_price) || 0)
+const lineNet = (r: ItemRow) => netPrice(lineGross(r), discountOf(r.discount))
 
 const fmt = (n: number) => n.toLocaleString('id-ID')
 
@@ -63,6 +75,9 @@ export default function BuatPurchasingPage() {
   const [autocomplete, setAutocomplete] = useState<AutocompleteState[]>([{ open: false, focused: -1 }])
   const [transformationPhase, setTransformationPhase] = useState(false)
   const [barangReady, setBarangReady] = useState<boolean | null>(false)
+  // Payment — only asked when the goods are already in the store ("Ya, sudah")
+  const [paymentMethod, setPaymentMethod] = useState<PaymentMethod | ''>('')
+  const [paymentDate, setPaymentDate] = useState('')
   const [submitting, setSubmitting] = useState(false)
   const [error, setError] = useState<string | null>(null)
   const [success, setSuccess] = useState<string | null>(null)
@@ -278,13 +293,17 @@ export default function BuatPurchasingPage() {
   // Default flow: record a Delivery Order (date + supplier + products/qty only, no price yet).
   // Price is filled in later by whoever confirms receipt ("Barang Diterima").
   const isDeliveryOrderMode = !transformationPhase && barangReady === false
+  // Goods already in the store: price, discount and how it was paid are known now.
+  const isPaymentMode = !transformationPhase && barangReady === true
 
   const validItems = items.filter(r => r.product_id && r.qty && (isDeliveryOrderMode || r.base_price))
   // "Harga Beli" is entered per the unit the staff picked (e.g. per Dus), matching
-  // how a supplier invoice states it — so total cost is just displayQty × displayPrice.
-  // Only when persisting to purchasing_items/stock_batches (always per base unit) does
-  // the price get divided by the conversion factor.
-  const total = validItems.reduce((sum, r) => sum + (parseFloat(r.qty) || 0) * (parseFloat(r.base_price) || 0), 0)
+  // how a supplier invoice states it — so total cost is just displayQty × displayPrice,
+  // minus the row's discount. Only when persisting to purchasing_items/stock_batches
+  // (always per base unit) does the price get divided by the conversion factor.
+  const grossTotal = validItems.reduce((sum, r) => sum + lineGross(r), 0)
+  const total = validItems.reduce((sum, r) => sum + lineNet(r), 0)
+  const discountTotal = grossTotal - total
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault()
@@ -305,7 +324,21 @@ export default function BuatPurchasingPage() {
       return
     }
 
-    const totalValue = validItems.reduce((sum, r) => sum + (parseFloat(r.qty) || 0) * (parseFloat(r.base_price) || 0), 0)
+    if (!isDeliveryOrderMode) {
+      const badDiscount = validItems.find(r => parseDiscount(r.discount) === null)
+      if (badDiscount) {
+        const p = products.find(pr => pr.id === badDiscount.product_id)
+        setError(`Diskon ${p?.name ?? 'produk'} tidak valid. Tulis angka 0–100, pisahkan dengan + untuk diskon bertingkat (mis. 15+3).`)
+        return
+      }
+    }
+
+    if (isPaymentMode) {
+      if (!paymentMethod) { setError('Pilih metode pembayaran.'); return }
+      if (paymentMethod === 'tempo' && !jatuhTempo) { setError('Isi tanggal Jatuh Tempo.'); return }
+    }
+
+    const totalValue = Math.round(validItems.reduce((sum, r) => sum + lineNet(r), 0) * 100) / 100
 
     // Check for duplicate (skip if user confirmed, or in Delivery Order mode where total is always 0)
     if (!skipDupCheck && !isDeliveryOrderMode) {
@@ -315,7 +348,8 @@ export default function BuatPurchasingPage() {
         .eq('supplier_id', Number(supplierId))
         .eq('date', date)
         .eq('total', totalValue)
-      if (jatuhTempo) dupQuery = dupQuery.eq('due_date', jatuhTempo)
+      const dupDue = (!isPaymentMode || paymentMethod === 'tempo') ? jatuhTempo : ''
+      if (dupDue) dupQuery = dupQuery.eq('due_date', dupDue)
       else dupQuery = dupQuery.is('due_date', null)
 
       const { data: dupData } = await dupQuery.limit(1).single()
@@ -352,30 +386,54 @@ export default function BuatPurchasingPage() {
 
     const status: PurchasingStatus = transformationPhase ? 'init' : barangReady ? 'completed' : 'created'
 
-    const dueTolerance = jatuhTempo
-      ? localDateStr(new Date(new Date(jatuhTempo).getTime() + 21 * 24 * 60 * 60 * 1000))
+    // A due date only creates bills when paying later: either the transformation
+    // override, or "Ya, sudah" with Tempo chosen.
+    const effectiveDue = (!isPaymentMode || paymentMethod === 'tempo') ? jatuhTempo : ''
+    const dueTolerance = effectiveDue
+      ? localDateStr(new Date(new Date(effectiveDue).getTime() + 21 * 24 * 60 * 60 * 1000))
       : null
+    const paidNow = isPaymentMode && paymentMethod === 'cash'
+    const payDate = paymentDate || date
 
-    const { data: pur, error: purErr } = await supabase.from('purchasing')
-      .insert({ code, supplier_id: supplierId, date, notes: notes.trim() || null, total: totalValue, created_by: appUser?.id, status, due_date: jatuhTempo || null, due_tolerance: dueTolerance })
-      .select('id').single()
+    const header = { code, supplier_id: supplierId, date, notes: notes.trim() || null, total: totalValue, created_by: appUser?.id, status, due_date: effectiveDue || null, due_tolerance: dueTolerance }
+    const paymentCols = isPaymentMode ? {
+      payment_method: paymentMethod,
+      payment_date: paidNow ? payDate : null,
+    } : {}
+
+    let paymentColsSaved = true
+    let { data: pur, error: purErr } = await supabase.from('purchasing')
+      .insert({ ...header, ...paymentCols }).select('id').single()
+    // Migration 20261223000003 not applied yet: save without the payment columns
+    // so the purchase itself isn't blocked; the outflow/bills below still record it.
+    if (purErr && isPaymentMode && /payment_|schema cache|column/i.test(purErr.message)) {
+      paymentColsSaved = false
+      ;({ data: pur, error: purErr } = await supabase.from('purchasing').insert(header).select('id').single())
+    }
 
     if (purErr || !pur) { setError(purErr?.message ?? 'Gagal menyimpan.'); setSubmitting(false); return }
 
     // 2. Insert purchasing_items
-    const purItems = validItems.map(r => ({
+    const purItems = validItems.map(r => {
+      // Convert the per-selected-unit price down to per-base-unit for storage,
+      // since stock_batches.base_price (and later COGS) always operate in base units.
+      const grossBase = (parseFloat(r.base_price) || 0) / factorFor(r)
+      const disc = Math.round(discountOf(r.discount) * 100) / 100
+      return {
       purchasing_id: pur.id,
       product_id: Number(r.product_id),
       qty: Math.round(baseQty(r)),
-      // Convert the per-selected-unit price down to per-base-unit for storage,
-      // since stock_batches.base_price (and later COGS) always operate in base units.
-      base_price: (parseFloat(r.base_price) || 0) / factorFor(r),
+      // Net (after discount) cost flows into stock/COGS; gross + percent kept for audit,
+      // same columns the Order "Barang Diterima" step fills.
+      base_price: netPrice(grossBase, disc),
+      gross_base_price: disc > 0 ? grossBase : null,
+      discount_percent: disc,
       // Keep the originally-selected unit + qty so a later Delivery Order
       // receive step can show/re-enter amounts in the same unit as the
       // supplier's invoice instead of only the converted base-unit number.
       unit_of_measurement_id: r.unit_id || null,
       entered_qty: parseFloat(r.qty) || null,
-    }))
+    }})
 
     const { data: insertedItems, error: itemsErr } = await supabase
       .from('purchasing_items').insert(purItems).select('id, product_id, qty, base_price')
@@ -418,8 +476,8 @@ export default function BuatPurchasingPage() {
     }
 
     // 4. Generate bills if period > 0 (period = weeks), extended by 3 weeks via due_tolerance
-    const periodVal = periodWeeks
-    if (periodVal > 0 && jatuhTempo && dueTolerance) {
+    const periodVal = effectiveDue ? periodWeeks : 0
+    if (periodVal > 0 && effectiveDue && dueTolerance) {
       const totalBills = periodVal + 3
       const installment = Math.floor(totalValue / totalBills)
       const purchaseDate = new Date(date)
@@ -445,13 +503,30 @@ export default function BuatPurchasingPage() {
       if (billErr) { setError(billErr.message); setSubmitting(false); return }
     }
 
+    // 5. Payment record for "Ya, sudah"
+    if (paidNow && totalValue > 0) {
+      // Paid on the spot: one purchasing outflow row (shows under Laporan Pengeluaran › Purchasing
+      // and Arus Keuangan; purchasing_id keeps it out of the daily cash-drawer list).
+      const { error: outErr } = await supabase.from('outflow').insert({
+        date: payDate,
+        category: 'Pembelian · Cash',
+        amount: totalValue,
+        description: `${code} · ${selectedSupplier!.name}`,
+        purchasing_id: pur.id,
+        paid_by: appUser?.id ?? null,
+      })
+      if (outErr) { setError(`Purchasing tersimpan, tapi pembayaran gagal dicatat: ${outErr.message}`); setSubmitting(false); return }
+    }
+
     setSubmitting(false)
     if (isDeliveryOrderMode) {
       setSuccess(`Delivery Order ${code} berhasil disimpan. Menunggu barang diterima.`)
       await logActivity(supabase, appUser?.id,
         USER_ACTIVITY.CREATE_DELIVERY_ORDER(appUser?.name ?? 'User', selectedSupplier!.name))
     } else {
-      setSuccess(`Purchasing ${code} berhasil disimpan.${periodVal > 0 ? ` ${periodVal} tagihan dibuat.` : ''} `)
+      const payNote = paidNow ? ' Dibayar cash, tanpa tagihan.' : ''
+      const migNote = paymentColsSaved ? '' : ' (Metode pembayaran belum tersimpan di purchasing — jalankan migration 20261223000003.)'
+      setSuccess(`Purchasing ${code} berhasil disimpan.${periodVal > 0 ? ` ${periodVal + 3} tagihan dibuat.` : ''}${payNote}${migNote}`)
       await logActivity(supabase, appUser?.id,
         USER_ACTIVITY.ADD_NEW_PURCHASING(appUser?.name ?? 'User', selectedSupplier!.name, totalValue))
     }
@@ -460,6 +535,8 @@ export default function BuatPurchasingPage() {
     setJatuhTempo('')
     setItems([emptyItem()])
     setWarehouseId('')
+    setPaymentMethod('')
+    setPaymentDate('')
   }
 
   return (
@@ -607,8 +684,8 @@ export default function BuatPurchasingPage() {
               />
             </div>
 
-            {/* Jatuh Tempo — entered later at receipt for Delivery Orders */}
-            {!isDeliveryOrderMode && (
+            {/* Jatuh Tempo — entered later at receipt for Delivery Orders; under "Tempo" when barang ready */}
+            {!isDeliveryOrderMode && !isPaymentMode && (
               <div>
                 <label className="block text-xs text-gray-500 mb-1">Jatuh Tempo</label>
                 <input
@@ -872,9 +949,33 @@ export default function BuatPurchasingPage() {
                   )}
                 </div>
 
+                {!isDeliveryOrderMode && (() => {
+                  const parsed = parseDiscount(row.discount)
+                  const disc = parsed?.effective ?? 0
+                  const unitNet = netPrice(parseFloat(row.base_price) || 0, disc)
+                  const unitAbbr = unitOptionsFor(row.product_id).find(o => o.id === row.unit_id)?.label.match(/\(([^)]+)\)/)?.[1]
+                  return (
+                    <div>
+                      <label className="block text-xs text-gray-500 mb-1">Diskon (%) <span className="text-gray-400 font-normal">— opsional</span></label>
+                      <DiscountInput value={row.discount} placeholder="0 atau 15+3+6" invalid={!parsed}
+                        onChange={v => updateItem(i, 'discount', v)} />
+                      {!parsed ? (
+                        <p className="text-[11px] text-red-600 mt-1">Tulis angka 0–100, pisahkan dengan + (mis. 15+3).</p>
+                      ) : disc > 0 && (
+                        <p className="text-[11px] text-gray-500 mt-1">
+                          {parsed.steps.length > 1 ? `${parsed.steps.join('% lalu ')}% · efektif ${fmt(Math.round(disc * 100) / 100)}%` : `${fmt(Math.round(disc * 100) / 100)}%`}
+                          {row.base_price && ` · Rp ${fmt(unitNet)}${unitAbbr ? ` / ${unitAbbr}` : ''}`}
+                        </p>
+                      )}
+                    </div>
+                  )
+                })()}
+
                 {!isDeliveryOrderMode && row.qty && row.base_price && (
                   <p className="text-xs text-gray-400 text-right">
-                    Subtotal: <span className="font-semibold text-gray-700">Rp {fmt((parseFloat(row.qty) || 0) * (parseFloat(row.base_price) || 0))}</span>
+                    Subtotal:{' '}
+                    {lineNet(row) !== lineGross(row) && <span className="line-through mr-1">Rp {fmt(lineGross(row))}</span>}
+                    <span className="font-semibold text-gray-700">Rp {fmt(lineNet(row))}</span>
                   </p>
                 )}
               </div>
@@ -891,9 +992,70 @@ export default function BuatPurchasingPage() {
 
           {/* Total */}
           {total > 0 && (
-            <div className="bg-white rounded-xl shadow-sm px-4 py-3 flex justify-between items-center">
-              <span className="text-sm text-gray-500">Total Pembelian</span>
-              <span className="text-base font-bold text-[#121358]">Rp {fmt(total)}</span>
+            <div className="bg-white rounded-xl shadow-sm px-4 py-3 space-y-1.5">
+              {discountTotal > 0.005 && (
+                <>
+                  <div className="flex justify-between text-sm text-gray-500">
+                    <span>Subtotal sebelum diskon</span><span>Rp {fmt(grossTotal)}</span>
+                  </div>
+                  <div className="flex justify-between text-sm text-red-700">
+                    <span>Diskon barang</span><span>− Rp {fmt(Math.round(discountTotal * 100) / 100)}</span>
+                  </div>
+                </>
+              )}
+              <div className={`flex justify-between items-center ${discountTotal > 0.005 ? 'pt-1.5 border-t border-gray-100' : ''}`}>
+                <span className="text-sm text-gray-500">Total Pembelian</span>
+                <span className="text-base font-bold text-[#121358]">Rp {fmt(total)}</span>
+              </div>
+            </div>
+          )}
+
+          {isPaymentMode && (
+            <div className="bg-white rounded-xl shadow-sm p-4 space-y-3">
+              <p className="text-xs font-semibold text-gray-500 uppercase tracking-wide">Metode Pembayaran <span className="text-red-500">*</span></p>
+              <div className="grid grid-cols-2 gap-2">
+                {PAYMENT_METHODS.map(m => {
+                  const active = paymentMethod === m.id
+                  return (
+                    <button key={m.id} type="button" aria-pressed={active} onClick={() => setPaymentMethod(m.id)}
+                      className={`min-h-16 text-left px-3 py-2.5 rounded-xl border-[1.5px] transition ${active ? 'bg-[#121358] border-[#121358] text-white' : 'bg-white border-gray-200 text-[#121358] hover:border-[#121358]/40'}`}>
+                      <span className="block text-sm font-semibold">{m.label}</span>
+                      <span className={`block text-[11px] ${active ? 'text-white/80' : 'text-gray-500'}`}>{m.hint}</span>
+                    </button>
+                  )
+                })}
+              </div>
+
+              {paymentMethod === 'cash' && (
+                <div className="space-y-3">
+                  <div>
+                    <label className="block text-xs text-gray-500 mb-1">Tanggal bayar</label>
+                    <input type="date" value={paymentDate || date} onChange={e => setPaymentDate(e.target.value)}
+                      className="w-full border border-gray-300 rounded-lg px-3 py-2.5 text-sm focus:outline-none focus:ring-2 focus:ring-[#121358]" />
+                  </div>
+                  <p className="text-xs text-[#121358] bg-[#EEF0FF] rounded-lg px-3 py-2">
+                    Langsung <b>lunas</b>, tidak ada tagihan dibuat. {total > 0 ? `Rp ${fmt(total)}` : 'Totalnya'} tercatat sebagai pengeluaran Purchasing.
+                  </p>
+                </div>
+              )}
+
+              {paymentMethod === 'tempo' && (
+                <div className="space-y-2">
+                  <div>
+                    <label className="block text-xs text-gray-500 mb-1">Jatuh Tempo <span className="text-red-500">*</span></label>
+                    <input type="date" value={jatuhTempo} min={date} onChange={e => setJatuhTempo(e.target.value)}
+                      className="w-full border border-gray-300 rounded-lg px-3 py-2.5 text-sm focus:outline-none focus:ring-2 focus:ring-[#121358]" />
+                    {periodCalc && (
+                      <p className="text-xs text-gray-400 mt-1">{periodCalc.weeks} minggu&nbsp;|&nbsp;{periodCalc.months} bulan</p>
+                    )}
+                  </div>
+                  {periodWeeks > 0 && total > 0 && (
+                    <p className="text-xs text-[#121358] bg-[#EEF0FF] rounded-lg px-3 py-2">
+                      Dibuat <b>{periodWeeks + 3} tagihan mingguan</b> ({periodWeeks} minggu + 3 minggu toleransi), ± Rp {fmt(Math.floor(total / (periodWeeks + 3)))} / minggu. Bayar lewat menu Tagihan.
+                    </p>
+                  )}
+                </div>
+              )}
             </div>
           )}
 
@@ -902,7 +1064,7 @@ export default function BuatPurchasingPage() {
             disabled={submitting}
             className="w-full bg-[#121358] hover:bg-[#1a1c6e] disabled:bg-[#121358]/40 text-white font-semibold py-3 rounded-xl transition text-sm"
           >
-            {submitting ? 'Menyimpan...' : isDeliveryOrderMode ? 'Simpan Delivery Order' : 'Simpan Purchasing'}
+            {submitting ? 'Menyimpan...' : isDeliveryOrderMode ? 'Simpan Delivery Order' : `Simpan Purchasing${total > 0 ? ` · Rp ${fmt(total)}` : ''}`}
           </button>
         </form>
       </div>
